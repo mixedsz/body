@@ -47,6 +47,7 @@ Config.FuneralAnnouncementTime = 10 -- in seconds
 
 Config.AdminGroups = { 'admin', 'leadadmin', 'management', 'superadmin', 'god' }
 Config.CKCommand = 'ck' -- Command to character kill
+Config.UnCKCommand = 'unck' -- Command to un-character kill (admin only)
 
 --#
 Config.BodyBagItem = {
