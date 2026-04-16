@@ -99,6 +99,71 @@ local function IsPlayerAdmin(playerId)
     return false
 end
 
+-- Save full CK backup before deletion so it can be restored via /unck
+local function SaveCKBackup(charIdentifier, charCitizenId, framework, firstName, lastName, adminName, ckTimestamp, callback)
+    if not Config.DeleteCharacter then
+        if callback then callback() end
+        return
+    end
+
+    local function doBackup(charResult, vehicleResults)
+        local identifier = (framework == "esx") and charIdentifier or nil
+        local citizenid = (framework ~= "esx") and charCitizenId or nil
+        exports.oxmysql:execute(
+            "INSERT INTO `ck_backup` (identifier, citizenid, framework, firstname, lastname, character_data, vehicle_data, ck_date, ck_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            {identifier, citizenid, framework, firstName, lastName, json.encode(charResult or {}), json.encode(vehicleResults or {}), ckTimestamp, adminName},
+            function()
+                if Config.Debug then
+                    print(string.format("[flake_bodybag] CK backup saved for %s %s", firstName, lastName))
+                end
+                if callback then callback() end
+            end
+        )
+    end
+
+    if framework == "esx" and charIdentifier then
+        exports.oxmysql:fetch(
+            string.format("SELECT * FROM `%s` WHERE identifier = ? LIMIT 1", Config.ESXUsersTable),
+            {charIdentifier},
+            function(charResults)
+                local charResult = charResults and charResults[1] or nil
+                if Config.DeletePlayerOwnedVehicle then
+                    exports.oxmysql:fetch(
+                        string.format("SELECT * FROM `%s` WHERE owner = ?", Config.ESXVehiclesTable),
+                        {charIdentifier},
+                        function(vehicleResults)
+                            doBackup(charResult, vehicleResults)
+                        end
+                    )
+                else
+                    doBackup(charResult, {})
+                end
+            end
+        )
+    elseif (framework == "qbx" or framework == "qb") and charCitizenId then
+        exports.oxmysql:fetch(
+            string.format("SELECT * FROM `%s` WHERE citizenid = ? LIMIT 1", Config.QBCorePlayersTable),
+            {charCitizenId},
+            function(charResults)
+                local charResult = charResults and charResults[1] or nil
+                if Config.DeletePlayerOwnedVehicle then
+                    exports.oxmysql:fetch(
+                        string.format("SELECT * FROM `%s` WHERE citizenid = ?", Config.QBCoreVehiclesTable),
+                        {charCitizenId},
+                        function(vehicleResults)
+                            doBackup(charResult, vehicleResults)
+                        end
+                    )
+                else
+                    doBackup(charResult, {})
+                end
+            end
+        )
+    else
+        if callback then callback() end
+    end
+end
+
 -- Handle player removal and cleanup
 local function HandlePlayerRemoval(sourceId, targetId, actionType)
     -- Input validation
@@ -140,6 +205,8 @@ local function HandlePlayerRemoval(sourceId, targetId, actionType)
     -- Initialize player names and framework player
     local sourceName = "Unknown"
     local targetName = "Unknown"
+    local targetFirstName = "Unknown"
+    local targetLastName = "Unknown"
     local targetFrameworkPlayer = nil
 
     -- Get framework-specific player data
@@ -163,6 +230,8 @@ local function HandlePlayerRemoval(sourceId, targetId, actionType)
             local lastName = targetPlayer.get("lastName") or targetPlayer.get("lastname")
             if firstName and lastName then
                 targetName = firstName .. " " .. lastName
+                targetFirstName = firstName
+                targetLastName = lastName
             else
                 targetName = targetPlayer.getName()
             end
@@ -178,8 +247,9 @@ local function HandlePlayerRemoval(sourceId, targetId, actionType)
         end
 
         if targetPlayer and targetPlayer.PlayerData and targetPlayer.PlayerData.charinfo then
-            targetName = (targetPlayer.PlayerData.charinfo.firstname or "Unknown") .. " " .. 
-                        (targetPlayer.PlayerData.charinfo.lastname or "Unknown")
+            targetFirstName = targetPlayer.PlayerData.charinfo.firstname or "Unknown"
+            targetLastName = targetPlayer.PlayerData.charinfo.lastname or "Unknown"
+            targetName = targetFirstName .. " " .. targetLastName
         end
     end
 
@@ -262,107 +332,115 @@ Time: **%s**]],
     end
 
     -- Only delete character/vehicles for bury and ck actions
-    if FrameworkName == "esx" and characterIdentifier then
-        -- ESX cleanup
-        local function cleanupCharacter()
-            if Config.DeleteCharacter then
-                exports.oxmysql:execute(
-                    string.format("DELETE FROM %s WHERE identifier = ?", Config.ESXUsersTable),
+    local function performDeletion()
+        if FrameworkName == "esx" and characterIdentifier then
+            -- ESX cleanup
+            local function cleanupCharacter()
+                if Config.DeleteCharacter then
+                    exports.oxmysql:execute(
+                        string.format("DELETE FROM %s WHERE identifier = ?", Config.ESXUsersTable),
+                        {characterIdentifier},
+                        function()
+                            if Config.Debug then
+                                print(string.format("[flake_bodybag] (ESX) Deleted player record for %s", characterIdentifier))
+                            end
+                        end
+                    )
+                end
+            end
+
+            if Config.DeletePlayerOwnedVehicle then
+                exports.oxmysql:fetch(
+                    string.format("SELECT plate, vehicle FROM %s WHERE owner = ?", Config.ESXVehiclesTable),
                     {characterIdentifier},
-                    function()
-                        if Config.Debug then
-                            print(string.format("[flake_bodybag] (ESX) Deleted player record for %s", characterIdentifier))
+                    function(results)
+                        -- Process vehicle results
+                        if results and #results > 0 then
+                            for _, vehicle in ipairs(results) do
+                                local plate = vehicle.plate or "Unknown"
+                                local vehicleData = json.decode(vehicle.vehicle or "{}")
+                                local model = vehicleData and vehicleData.model and tostring(vehicleData.model) or "UnknownModel"
+
+                                if Config.Debug then
+                                    print(string.format("[flake_bodybag] (ESX) Deleting veh plate=%s, model=%s", plate, model))
+                                end
+                            end
+
+                            -- Delete vehicles
+                            exports.oxmysql:execute(
+                                string.format("DELETE FROM %s WHERE owner = ?", Config.ESXVehiclesTable),
+                                {characterIdentifier},
+                                function()
+                                    cleanupCharacter()
+                                    if Config.Debug then
+                                        print(string.format("[flake_bodybag] (ESX) Deleted vehicles for %s", characterIdentifier))
+                                    end
+                                end
+                            )
+                        else
+                            -- No vehicles found, still cleanup character if configured
+                            cleanupCharacter()
                         end
                     end
                 )
+            else
+                cleanupCharacter()
             end
-        end
-
-        if Config.DeletePlayerOwnedVehicle then
-            exports.oxmysql:fetch(
-                string.format("SELECT plate, vehicle FROM %s WHERE owner = ?", Config.ESXVehiclesTable),
-                {characterIdentifier},
-                function(results)
-                    -- Process vehicle results
-                    if results and #results > 0 then
-                        for _, vehicle in ipairs(results) do
-                            local plate = vehicle.plate or "Unknown"
-                            local vehicleData = json.decode(vehicle.vehicle or "{}")
-                            local model = vehicleData and vehicleData.model and tostring(vehicleData.model) or "UnknownModel"
-
+        elseif (FrameworkName == "qbx" or FrameworkName == "qb") and citizenId then
+            -- QB/QBX cleanup
+            local function cleanupCharacter()
+                if Config.DeleteCharacter then
+                    exports.oxmysql:execute(
+                        string.format("DELETE FROM %s WHERE citizenid = ?", Config.QBCorePlayersTable),
+                        {citizenId},
+                        function()
                             if Config.Debug then
-                                print(string.format("[flake_bodybag] (ESX) Deleting veh plate=%s, model=%s", plate, model))
+                                print(string.format("[flake_bodybag] (QBCore) Deleted player record for %s", citizenId))
                             end
                         end
-
-                        -- Delete vehicles
-                        exports.oxmysql:execute(
-                            string.format("DELETE FROM %s WHERE owner = ?", Config.ESXVehiclesTable),
-                            {characterIdentifier},
-                            function()
-                                cleanupCharacter()
-                                if Config.Debug then
-                                    print(string.format("[flake_bodybag] (ESX) Deleted vehicles for %s", characterIdentifier))
-                                end
-                            end
-                        )
-                    else
-                        -- No vehicles found, still cleanup character if configured
-                        cleanupCharacter()
-                    end
+                    )
                 end
-            )
-        else
-            cleanupCharacter()
-        end
-    elseif (FrameworkName == "qbx" or FrameworkName == "qb") and citizenId then
-        -- QB/QBX cleanup
-        local function cleanupCharacter()
-            if Config.DeleteCharacter then
-                exports.oxmysql:execute(
-                    string.format("DELETE FROM %s WHERE citizenid = ?", Config.QBCorePlayersTable),
+            end
+
+            if Config.DeletePlayerOwnedVehicle then
+                exports.oxmysql:fetch(
+                    string.format("SELECT plate, mods FROM %s WHERE citizenid = ?", Config.QBCoreVehiclesTable),
                     {citizenId},
-                    function()
-                        if Config.Debug then
-                            print(string.format("[flake_bodybag] (QBCore) Deleted player record for %s", citizenId))
+                    function(results)
+                        if results and #results > 0 then
+                            for _, vehicle in ipairs(results) do
+                                local plate = vehicle.plate or "Unknown"
+                                local vehicleData = json.decode(vehicle.mods or "{}")
+                                local model = vehicleData and vehicleData.model and tostring(vehicleData.model) or "UnknownModel"
+
+                                if Config.Debug then
+                                    print(string.format("[flake_bodybag] (QBCore) Deleting veh plate=%s, model=%s", plate, model))
+                                end
+                            end
+
+                            exports.oxmysql:execute(
+                                string.format("DELETE FROM %s WHERE citizenid = ?", Config.QBCoreVehiclesTable),
+                                {citizenId},
+                                function()
+                                    cleanupCharacter()
+                                    if Config.Debug then
+                                        print(string.format("[flake_bodybag] (QBCore) Deleted vehicles for %s", citizenId))
+                                    end
+                                end
+                            )
                         end
                     end
                 )
+            else
+                cleanupCharacter()
             end
         end
+    end
 
-        if Config.DeletePlayerOwnedVehicle then
-            exports.oxmysql:fetch(
-                string.format("SELECT plate, mods FROM %s WHERE citizenid = ?", Config.QBCoreVehiclesTable),
-                {citizenId},
-                function(results)
-                    if results and #results > 0 then
-                        for _, vehicle in ipairs(results) do
-                            local plate = vehicle.plate or "Unknown"
-                            local vehicleData = json.decode(vehicle.mods or "{}")
-                            local model = vehicleData and vehicleData.model and tostring(vehicleData.model) or "UnknownModel"
-                            
-                            if Config.Debug then
-                                print(string.format("[flake_bodybag] (QBCore) Deleting veh plate=%s, model=%s", plate, model))
-                            end
-                        end
-                        
-                        exports.oxmysql:execute(
-                            string.format("DELETE FROM %s WHERE citizenid = ?", Config.QBCoreVehiclesTable),
-                            {citizenId},
-                            function()
-                                cleanupCharacter()
-                                if Config.Debug then
-                                    print(string.format("[flake_bodybag] (QBCore) Deleted vehicles for %s", citizenId))
-                                end
-                            end
-                        )
-                    end
-                end
-            )
-        else
-            cleanupCharacter()
-        end
+    if actionType == "ck" and Config.DeleteCharacter then
+        SaveCKBackup(characterIdentifier, citizenId, FrameworkName, targetFirstName, targetLastName, sourceName, timestamp, performDeletion)
+    else
+        performDeletion()
     end
 end
 
@@ -1230,6 +1308,26 @@ AddEventHandler("flake_bodybag:serverRemoveItem", function(itemName, amount)
     end
 end)
 
+-- Auto-create CK backup table on resource start
+CreateThread(function()
+    Wait(500)
+    exports.oxmysql:execute([[
+        CREATE TABLE IF NOT EXISTS `ck_backup` (
+            `id` int(11) NOT NULL AUTO_INCREMENT,
+            `identifier` varchar(60) DEFAULT NULL,
+            `citizenid` varchar(50) DEFAULT NULL,
+            `framework` varchar(10) NOT NULL DEFAULT 'esx',
+            `firstname` varchar(50) DEFAULT NULL,
+            `lastname` varchar(50) DEFAULT NULL,
+            `character_data` longtext DEFAULT NULL,
+            `vehicle_data` longtext DEFAULT NULL,
+            `ck_date` varchar(50) DEFAULT NULL,
+            `ck_by` varchar(100) DEFAULT NULL,
+            PRIMARY KEY (`id`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    ]], {})
+end)
+
 -- Register CK command
 RegisterCommand(Config.CKCommand, function(source, args, raw)
     if not IsPlayerAdmin(source) then
@@ -1250,4 +1348,119 @@ RegisterCommand(Config.CKCommand, function(source, args, raw)
     
     HandlePlayerRemoval(source, targetId, "ck")
     TriggerEvent("flake_bodybagSV:notify", source, "Player has been CKed.", "success")
+end)
+
+-- Register UnCK command (admin only) - fetches CKed characters and sends list to admin client
+RegisterCommand(Config.UnCKCommand, function(source, args, raw)
+    if not IsPlayerAdmin(source) then
+        TriggerEvent("flake_bodybagSV:notify", source, "You are not authorized to use this command!", "error")
+        return
+    end
+
+    local searchTerm = args[1] and table.concat(args, " ") or nil
+    local query = "SELECT id, identifier, citizenid, framework, firstname, lastname, ck_date, ck_by FROM `ck_backup`"
+    local params = {}
+
+    if searchTerm and searchTerm ~= "" then
+        query = query .. " WHERE LOWER(CONCAT(COALESCE(firstname,''), ' ', COALESCE(lastname,''))) LIKE LOWER(?)"
+        params = {"%" .. searchTerm .. "%"}
+    end
+
+    query = query .. " ORDER BY ck_date DESC"
+
+    exports.oxmysql:fetch(query, params, function(results)
+        TriggerClientEvent("flake_bodybag:showCkedList", source, results or {})
+    end)
+end)
+
+-- Restore a CKed character from backup
+RegisterServerEvent("flake_bodybag:enableCharacter")
+AddEventHandler("flake_bodybag:enableCharacter", function(backupId)
+    local source = source
+    if not IsPlayerAdmin(source) then
+        TriggerEvent("flake_bodybagSV:notify", source, "You are not authorized!", "error")
+        return
+    end
+
+    exports.oxmysql:fetch("SELECT * FROM `ck_backup` WHERE id = ? LIMIT 1", {backupId}, function(rows)
+        local backup = rows and rows[1]
+        if not backup then
+            TriggerEvent("flake_bodybagSV:notify", source, "Backup not found!", "error")
+            return
+        end
+
+        local charData = json.decode(backup.character_data or "{}")
+        local vehicleData = json.decode(backup.vehicle_data or "[]")
+        local framework = backup.framework
+        local charTable = (framework == "esx") and Config.ESXUsersTable or Config.QBCorePlayersTable
+        local vehicleTable = (framework == "esx") and Config.ESXVehiclesTable or Config.QBCoreVehiclesTable
+        local fullName = (backup.firstname or "Unknown") .. " " .. (backup.lastname or "Unknown")
+
+        local function finalize()
+            exports.oxmysql:execute("DELETE FROM `ck_backup` WHERE id = ?", {backupId}, function()
+                TriggerEvent("flake_bodybagSV:notify", source, fullName .. " has been revived!", "success")
+                SendDiscordLog(65280, "UnCK Logs",
+                    string.format("**Character Revived**\n\nCharacter: **%s**\nRevived by: **%s**\nOriginal CK by: **%s**\nCK Date: **%s**",
+                        fullName,
+                        GetPlayerName(source) or "Unknown",
+                        backup.ck_by or "Unknown",
+                        backup.ck_date or "Unknown"
+                    ),
+                    "UnCK Logs"
+                )
+                if Config.Debug then
+                    print(string.format("[flake_bodybag] Character %s revived by %s", fullName, GetPlayerName(source)))
+                end
+            end)
+        end
+
+        local function restoreVehicles(cb)
+            if not vehicleData or #vehicleData == 0 then
+                if cb then cb() end
+                return
+            end
+            local pending = #vehicleData
+            local function checkDone()
+                pending = pending - 1
+                if pending <= 0 and cb then cb() end
+            end
+            for _, vehicle in ipairs(vehicleData) do
+                local vcols, vplaceholders, vvals = {}, {}, {}
+                for col, val in pairs(vehicle) do
+                    table.insert(vcols, '`' .. col .. '`')
+                    table.insert(vplaceholders, '?')
+                    table.insert(vvals, val)
+                end
+                if #vcols > 0 then
+                    exports.oxmysql:execute(
+                        string.format('INSERT IGNORE INTO `%s` (%s) VALUES (%s)', vehicleTable, table.concat(vcols, ', '), table.concat(vplaceholders, ', ')),
+                        vvals,
+                        function() checkDone() end
+                    )
+                else
+                    checkDone()
+                end
+            end
+        end
+
+        if not charData or next(charData) == nil then
+            TriggerEvent("flake_bodybagSV:notify", source, "Character backup data is empty!", "error")
+            return
+        end
+
+        local ccols, cplaceholders, cvals = {}, {}, {}
+        for col, val in pairs(charData) do
+            table.insert(ccols, '`' .. col .. '`')
+            table.insert(cplaceholders, '?')
+            table.insert(cvals, val)
+        end
+
+        exports.oxmysql:execute(
+            string.format('INSERT IGNORE INTO `%s` (%s) VALUES (%s)', charTable, table.concat(ccols, ', '), table.concat(cplaceholders, ', ')),
+            cvals,
+            function()
+                restoreVehicles(finalize)
+            end
+        )
+    end)
 end)

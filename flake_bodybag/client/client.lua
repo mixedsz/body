@@ -847,6 +847,68 @@ CreateThread(function()
             }
         )
     end
+    if Config.UnCKCommand and Config.UnCKCommand ~= "" then
+        TriggerEvent("chat:addSuggestion",
+            "/" .. Config.UnCKCommand,
+            "Revive a wrongfully CKed character (admin only)",
+            {
+                {name = "name", help = "Optional: filter by character name"}
+            }
+        )
+    end
+end)
+
+-- Show list of CKed characters for admin to select and restore
+RegisterNetEvent("flake_bodybag:showCkedList")
+AddEventHandler("flake_bodybag:showCkedList", function(characters)
+    if not characters or #characters == 0 then
+        lib.notify({
+            description = 'No CKed characters found',
+            type = 'info',
+            position = 'center-right'
+        })
+        return
+    end
+
+    table.sort(characters, function(a, b)
+        local nameA = (a.firstname or "") .. " " .. (a.lastname or "")
+        local nameB = (b.firstname or "") .. " " .. (b.lastname or "")
+        return nameA < nameB
+    end)
+
+    local menuOptions = {}
+    for _, char in ipairs(characters) do
+        local fullName = (char.firstname or "Unknown") .. " " .. (char.lastname or "Unknown")
+        local charId = char.id
+        table.insert(menuOptions, {
+            title = fullName,
+            description = "CK'd on: " .. (char.ck_date or "Unknown") .. " | By: " .. (char.ck_by or "Unknown"),
+            icon = 'user-xmark',
+            onSelect = function()
+                local alert = lib.alertDialog({
+                    header = 'Confirm UnCK',
+                    content = string.format('Are you sure you want to unCK **%s**?\n\nThis will restore their character and all vehicles.', fullName),
+                    centered = true,
+                    cancel = true,
+                    labels = {
+                        confirm = 'CONFIRM',
+                        cancel = 'CANCEL'
+                    }
+                })
+                if alert == 'confirm' then
+                    TriggerServerEvent('flake_bodybag:enableCharacter', charId)
+                end
+            end
+        })
+    end
+
+    lib.registerContext({
+        id = 'flake_bodybag_unck_menu',
+        title = 'CKed Characters (' .. #characters .. ')',
+        options = menuOptions
+    })
+
+    lib.showContext('flake_bodybag_unck_menu')
 end)
 
 -- Coffin placement handler (defined early so it can be used by events)
